@@ -259,11 +259,6 @@ input[type=range]::-moz-range-thumb{width:12px;height:12px;border-radius:50%;bac
           <label class="tg"><span>초점 박스</span><input type="checkbox" data-tog="focus"><i></i></label>
           <label class="tg"><span>REC 표시</span><input type="checkbox" data-tog="rec"><i></i></label>
         </div>
-        <div class="group">
-          <div class="gt"><span class="l">DATE</span></div>
-          <label class="tg"><span>날짜 스탬프</span><input type="checkbox" data-tog="date"><i></i></label>
-          <input class="text" id="dateText" maxlength="24">
-        </div>
       </section>
 
       <!-- FILTER -->
@@ -333,8 +328,8 @@ input[type=range]::-moz-range-thumb{width:12px;height:12px;border-radius:50%;bac
         <div class="group">
           <div class="gt"><span class="l">PNG</span></div>
           <div class="chips cols" data-group="png" style="--c:2">
-            <button class="chip on" data-v="1">1080px</button>
-            <button class="chip" data-v="2">2160px</button>
+            <button class="chip" data-v="1">1080px</button>
+            <button class="chip on" data-v="2">2160px</button>
           </div>
         </div>
         <div class="group">
@@ -359,20 +354,18 @@ input[type=range]::-moz-range-thumb{width:12px;height:12px;border-radius:50%;bac
 (() => {
 'use strict';
 const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
-const TAU = Math.PI * 2, W0 = 1080, MAXSRC = 2560;
+const TAU = Math.PI * 2, W0 = 1080, MAXSRC = 3200;
 const FONT = 'Pretendard,-apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Malgun Gothic",sans-serif';
 const fr = x => x - Math.floor(x);
 const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
 
 /* ---------------- state ---------------- */
-const today = new Date();
 const S = {
   ratio: [4, 5], style: 'dark', accent: '#ffffff',
   brackets: true, grid: true, modes: true, zoomPill: false, focus: false, rec: false,
-  date: false, dateText: `'${String(today.getFullYear()).slice(2)} ${String(today.getMonth() + 1).padStart(2, '0')} ${String(today.getDate()).padStart(2, '0')}`,
   adj: { bright: 0, contrast: 0, sat: 0, warm: 0, fade: 0, vig: 0, grain: 0 },
   fx: 'none', fxAmount: 30, fxSize: 1, fxSpeed: 2, fxColor: 'auto', caption: 'TEXT', capFont: 'basic', leak: false, flash: false,
-  png: 1, gifW: 720, gifDur: 3, gifFps: 15, dither: true,
+  png: 2, gifW: 720, gifDur: 3, gifFps: 15, dither: true,
   view: { zoom: 1, ox: 0, oy: 0, rot: 0, flip: false }
 };
 const PRESETS = {
@@ -386,8 +379,11 @@ const PRESETS = {
   dream:   { bright: 10, contrast: -14, sat: -6, warm: 16, fade: 26, vig: 0, grain: 8 }
 };
 
-let base = null, baseData = null, proc = null, procCtx = null, mini = null;
-const view = $('#view'), vctx = view.getContext('2d'), stage = $('#stage');
+const P3_OK = (() => { try { const c = document.createElement('canvas').getContext('2d', { colorSpace: 'display-p3' }); return c.getContextAttributes && c.getContextAttributes().colorSpace === 'display-p3'; } catch (e) { return false; } })();
+let CS = 'srgb';
+const ctx2d = (c, o = {}) => c.getContext('2d', CS === 'srgb' ? o : { ...o, colorSpace: CS });
+let base = null, baseData = null, proc = null, procCtx = null, procCanvas = null, orig = null, levels = [], mini = null;
+const view = $('#view'), vctx = view.getContext('2d', P3_OK ? { colorSpace: 'display-p3' } : {}), stage = $('#stage');
 let viewScale = 1, dirty = true, playing = true, tStart = performance.now(), pausedU = 0, lastDraw = 0, liveFlash = -1e9;
 
 /* ---------------- geometry ---------------- */
@@ -546,14 +542,41 @@ function rr(ctx, x, y, w, h, r) {
 }
 function hexA(hex, a) { const n = parseInt(hex.slice(1), 16); return `rgba(${n >> 16 & 255},${n >> 8 & 255},${n & 255},${a})`; }
 
+function buildLevels(src) {
+  const L = [src]; let cur = src, w = src.width, h = src.height;
+  while (Math.max(w, h) > 600) {
+    w = Math.max(1, Math.round(w / 2)); h = Math.max(1, Math.round(h / 2));
+    const c = document.createElement('canvas'); c.width = w; c.height = h;
+    const x = ctx2d(c); x.imageSmoothingEnabled = true; x.imageSmoothingQuality = 'high'; x.drawImage(cur, 0, 0, w, h);
+    L.push(c); cur = c;
+  }
+  return L;
+}
+function pickLevel(ctx, drawW) {
+  const m = ctx.getTransform(), dev = Math.abs(drawW * Math.hypot(m.a, m.b));
+  for (let i = levels.length - 1; i >= 0; i--) if (levels[i].width >= dev) return levels[i];
+  return levels[0] || proc;
+}
 function drawPhoto(ctx, g) {
   const v = S.view, s = coverScale(g) * v.zoom, w = proc.width * s, h = proc.height * s;
   ctx.save(); ctx.translate(g.W / 2 + v.ox, g.H / 2 + v.oy);
   if (v.flip) ctx.scale(-1, 1);
   ctx.rotate(v.rot * Math.PI / 2);
   ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(proc, -w / 2, -h / 2, w, h);
+  ctx.drawImage(pickLevel(ctx, w), -w / 2, -h / 2, w, h);
   ctx.restore();
+}
+// centered text with letter spacing (native letterSpacing when supported, per-glyph fallback otherwise)
+function fillTight(ctx, text, x, y, sp) {
+  if ('letterSpacing' in ctx) {
+    const prev = ctx.letterSpacing; ctx.letterSpacing = sp + 'px';
+    ctx.fillText(text, x - sp / 2, y); ctx.letterSpacing = prev; return;
+  }
+  const chars = [...text], ws = chars.map(c => ctx.measureText(c).width);
+  let cur = x - (ws.reduce((a, b) => a + b, 0) + sp * (chars.length - 1)) / 2;
+  const al = ctx.textAlign; ctx.textAlign = 'left';
+  chars.forEach((c, i) => { ctx.fillText(c, cur, y); cur += ws[i] + sp; });
+  ctx.textAlign = al;
 }
 function drawPlaceholder(ctx, g, live) {
   const { W, H } = g, light = S.style === 'light';
@@ -567,8 +590,8 @@ function drawPlaceholder(ctx, g, live) {
   ctx.beginPath(); ctx.arc(cx - 18, cy - 66, 9, 0, TAU); ctx.stroke();
   ctx.beginPath(); ctx.moveTo(cx - 52, cy - 24); ctx.lineTo(cx - 14, cy - 52); ctx.lineTo(cx + 8, cy - 34); ctx.lineTo(cx + 24, cy - 46); ctx.lineTo(cx + 52, cy - 22); ctx.stroke();
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.fillStyle = 'rgba(70,76,100,.72)'; ctx.font = `600 38px ${FONT}`; ctx.fillText('이미지를 넣어주세요', cx, cy + 46);
-  ctx.fillStyle = 'rgba(70,76,100,.45)'; ctx.font = `500 26px ${FONT}`; ctx.fillText('클릭 · 드래그 · 붙여넣기', cx, cy + 96);
+  ctx.fillStyle = 'rgba(70,76,100,.72)'; ctx.font = `600 38px ${FONT}`; fillTight(ctx, '이미지를 넣어주세요', cx, cy + 46, -1.6);
+  ctx.fillStyle = 'rgba(70,76,100,.45)'; ctx.font = `500 26px ${FONT}`; fillTight(ctx, '클릭 · 드래그 · 붙여넣기', cx, cy + 96, -0.8);
 }
 function drawVignette(ctx, g) {
   const v = S.adj.vig; if (v <= 0) return;
@@ -675,11 +698,6 @@ function drawOverlays(ctx, g, u) {
     ctx.fillStyle = '#fff'; rr(ctx, bx + 5, y - 10, 36, 20, 4); ctx.fill(); rr(ctx, bx + 61, y - 6, 5, 12, 2); ctx.fill();
     ctx.shadowBlur = 0; ctx.shadowColor = 'transparent';
   }
-  if (S.date && S.dateText.trim()) {
-    ctx.font = 'bold 52px "Courier New",ui-monospace,monospace'; ctx.textAlign = 'right'; ctx.textBaseline = 'alphabetic';
-    ctx.shadowColor = 'rgba(255,110,20,.9)'; ctx.shadowBlur = 16; ctx.fillStyle = '#ff9a3c';
-    ctx.fillText(S.dateText, W - m - 38, H - m - 46); ctx.shadowBlur = 0; ctx.shadowColor = 'transparent';
-  }
   if (S.zoomPill) {
     const cx = W / 2, cy = H - 82;
     ctx.fillStyle = 'rgba(0,0,0,.3)'; rr(ctx, cx - 118, cy - 40, 236, 80, 40); ctx.fill();
@@ -764,21 +782,33 @@ function render(ctx, sc, u, fno, live) {
 }
 
 /* ---------------- image + filters ---------------- */
-function loadFile(file) {
+let lastUrl = null;
+async function detectWide(file) {
+  try {
+    const buf = new Uint8Array(await file.slice(0, 393216).arrayBuffer());
+    let str = ''; for (let i = 0; i < buf.length; i += 8192) str += String.fromCharCode.apply(null, buf.subarray(i, i + 8192));
+    str = str.replace(/\0/g, '');
+    return /Display P3|DCI-P3|P3 D65|Adobe RGB|ProPhoto|Rec\.? ?2020|BT\.?2020/i.test(str);
+  } catch (e) { return false; }
+}
+async function loadFile(file) {
   if (!file || !/^image\//.test(file.type)) { toast('이미지 파일만 넣을 수 있어요'); return; }
-  const url = URL.createObjectURL(file), img = new Image();
+  const wide = P3_OK && await detectWide(file);
+  if (lastUrl) URL.revokeObjectURL(lastUrl);
+  const url = URL.createObjectURL(file), img = new Image(); lastUrl = url;
   img.onload = () => {
+    CS = wide ? 'display-p3' : 'srgb';
     const k = Math.min(1, MAXSRC / Math.max(img.naturalWidth, img.naturalHeight));
     const w = Math.max(1, Math.round(img.naturalWidth * k)), h = Math.max(1, Math.round(img.naturalHeight * k));
     base = document.createElement('canvas'); base.width = w; base.height = h;
-    const bc = base.getContext('2d', { willReadFrequently: true }); bc.imageSmoothingQuality = 'high'; bc.drawImage(img, 0, 0, w, h);
+    const bc = ctx2d(base, { willReadFrequently: true }); bc.imageSmoothingQuality = 'high'; bc.drawImage(img, 0, 0, w, h);
     baseData = bc.getImageData(0, 0, w, h);
-    proc = document.createElement('canvas'); proc.width = w; proc.height = h; procCtx = proc.getContext('2d');
-    URL.revokeObjectURL(url);
+    procCanvas = document.createElement('canvas'); procCanvas.width = w; procCanvas.height = h; procCtx = ctx2d(procCanvas);
+    orig = img;
     S.view = { zoom: 1, ox: 0, oy: 0, rot: 0, flip: false };
     processImage(); clampView(); updateZoomUI();
     $('#fileName').textContent = file.name || '붙여넣은 이미지'; $('#topName').textContent = file.name || '붙여넣은 이미지';
-    $('#fileMeta').textContent = `${img.naturalWidth} × ${img.naturalHeight}px · 눌러서 바꾸기`;
+    $('#fileMeta').textContent = `${img.naturalWidth} × ${img.naturalHeight}px${wide ? ' · 넓은 색역(P3) 유지' : ''} · 눌러서 바꾸기`;
     $('#dropThumb').style.backgroundImage = `url(${mini.toDataURL('image/jpeg', .8)})`; $('#dropThumb').innerHTML = '';
     toast('사진을 불러왔어요');
     dirty = true;
@@ -789,9 +819,11 @@ function loadFile(file) {
 function processImage() {
   if (!baseData) return;
   const a = S.adj;
-  if (!a.bright && !a.contrast && !a.sat && !a.warm && !a.fade) procCtx.putImageData(baseData, 0, 0);
+  const prevW = proc ? proc.width : 0;
+  if (!a.bright && !a.contrast && !a.sat && !a.warm && !a.fade) proc = orig;
   else {
-    const src = baseData.data, out = new ImageData(baseData.width, baseData.height), d = out.data;
+    proc = procCanvas;
+    const src = baseData.data; let out; try { out = new ImageData(baseData.width, baseData.height, { colorSpace: baseData.colorSpace || 'srgb' }); } catch (e) { out = new ImageData(baseData.width, baseData.height); } const d = out.data;
     const cc = a.contrast * 1.28, cf = (259 * (cc + 255)) / (255 * (259 - cc)), br = a.bright * .8, fd = a.fade / 100, wm = a.warm * .3, s = 1 + a.sat / 100;
     const luts = [wm, wm * .15, -wm].map(off => {
       const L = new Uint8ClampedArray(256);
@@ -810,9 +842,10 @@ function processImage() {
     }
     procCtx.putImageData(out, 0, 0);
   }
+  levels = buildLevels(proc);
   const k = Math.min(1, 400 / Math.max(proc.width, proc.height));
   mini = document.createElement('canvas'); mini.width = Math.max(1, Math.round(proc.width * k)); mini.height = Math.max(1, Math.round(proc.height * k));
-  const mc = mini.getContext('2d'); mc.imageSmoothingQuality = 'high'; mc.drawImage(proc, 0, 0, mini.width, mini.height);
+  const mc = mini.getContext('2d'); mc.imageSmoothingQuality = 'high'; mc.drawImage(levels[levels.length - 1], 0, 0, mini.width, mini.height);
   dirty = true;
 }
 let procPending = false;
@@ -827,14 +860,19 @@ class Bytes {
   u16(v) { this.byte(v & 255); this.byte(v >> 8 & 255); }
   str(s) { for (const c of s) this.byte(c.charCodeAt(0)); }
 }
-function medianCut(hist, max) {
-  const cols = []; for (let i = 0; i < 32768; i++) if (hist[i]) cols.push(i);
-  const ch = [c => c >> 10 & 31, c => c >> 5 & 31, c => c & 31];
-  const box = arr => { const mn = [31, 31, 31], mx = [0, 0, 0]; let n = 0; for (const c of arr) { for (let k = 0; k < 3; k++) { const v = ch[k](c); if (v < mn[k]) mn[k] = v; if (v > mx[k]) mx[k] = v; } n += hist[c]; } return { arr, mn, mx, n }; };
+function medianCut(hist, sums, max) {
+  const cols = []; for (let i = 0; i < hist.length; i++) if (hist[i]) cols.push(i);
+  const ch = [c => c >> 12 & 63, c => c >> 6 & 63, c => c & 63];
+  const box = arr => { const mn = [63, 63, 63], mx = [0, 0, 0]; let n = 0; for (const c of arr) { for (let k = 0; k < 3; k++) { const v = ch[k](c); if (v < mn[k]) mn[k] = v; if (v > mx[k]) mx[k] = v; } n += hist[c]; } return { arr, mn, mx, n }; };
   const boxes = [box(cols)];
   while (boxes.length < max) {
     let bi = -1, best = 0;
-    boxes.forEach((b, i) => { if (b.arr.length < 2) return; const r = Math.max(b.mx[0] - b.mn[0], b.mx[1] - b.mn[1], b.mx[2] - b.mn[2]); const sc = r * Math.sqrt(b.n); if (sc > best) { best = sc; bi = i; } });
+    boxes.forEach((b, i) => {
+      if (b.arr.length < 2) return;
+      const dr = (b.mx[0] - b.mn[0]) * 1.0, dg = (b.mx[1] - b.mn[1]) * 1.2, db = (b.mx[2] - b.mn[2]) * .9;
+      const r = Math.max(dr, dg, db), sc = r * r * Math.sqrt(b.n);
+      if (sc > best) { best = sc; bi = i; }
+    });
     if (bi < 0) break;
     const b = boxes[bi], rs = [0, 1, 2].map(k => b.mx[k] - b.mn[k]), f = ch[rs.indexOf(Math.max(...rs))];
     b.arr.sort((p, q) => f(p) - f(q));
@@ -844,8 +882,8 @@ function medianCut(hist, max) {
   const pal = new Uint8Array(768);
   boxes.forEach((b, i) => {
     let r = 0, g = 0, bl = 0, n = 0;
-    for (const c of b.arr) { const h = hist[c]; r += ((c >> 10 & 31) * 8 + 4) * h; g += ((c >> 5 & 31) * 8 + 4) * h; bl += ((c & 31) * 8 + 4) * h; n += h; }
-    pal[i * 3] = r / n; pal[i * 3 + 1] = g / n; pal[i * 3 + 2] = bl / n;
+    for (const c of b.arr) { r += sums[c * 3]; g += sums[c * 3 + 1]; bl += sums[c * 3 + 2]; n += hist[c]; }
+    pal[i * 3] = Math.round(r / n); pal[i * 3 + 1] = Math.round(g / n); pal[i * 3 + 2] = Math.round(bl / n);
   });
   return { pal, count: boxes.length };
 }
@@ -898,41 +936,61 @@ async function exportGIF() {
     const c = document.createElement('canvas'); c.width = w; c.height = h;
     const ctx = c.getContext('2d', { willReadFrequently: true });
     lbl.textContent = '분석 중';
-    const hist = new Uint32Array(32768);
-    for (const f of [0, N >> 2, N >> 1, (3 * N) >> 2]) {
+    const hist = new Uint32Array(262144), sums = new Float64Array(262144 * 3);
+    const samp = [...new Set([0, 1, 2, 3, 4, 5].map(i => Math.floor(i * N / 6)))];
+    for (const f of samp) {
       render(ctx, sc, f / N, f, false);
       const d = ctx.getImageData(0, 0, w, h).data;
-      for (let i = 0; i < d.length; i += 12) hist[(d[i] >> 3) << 10 | (d[i + 1] >> 3) << 5 | d[i + 2] >> 3]++;
+      for (let i = 0; i < d.length; i += 8) {
+        const k = (d[i] >> 2) << 12 | (d[i + 1] >> 2) << 6 | d[i + 2] >> 2;
+        hist[k]++; sums[k * 3] += d[i]; sums[k * 3 + 1] += d[i + 1]; sums[k * 3 + 2] += d[i + 2];
+      }
       await idle();
     }
-    const { pal, count } = medianCut(hist, 256);
-    const lut = new Int16Array(32768).fill(-1);
+    const { pal, count } = medianCut(hist, sums, 256);
+    const lut = new Int16Array(262144).fill(-1);
     const nearest = k => {
-      const r = (k >> 10 & 31) * 8 + 4, gg = (k >> 5 & 31) * 8 + 4, b = (k & 31) * 8 + 4;
+      const r = (k >> 12 & 63) * 4 + 2, gg = (k >> 6 & 63) * 4 + 2, b = (k & 63) * 4 + 2;
       let bi = 0, bd = 1e9;
-      for (let j = 0; j < count; j++) { const dr = pal[j * 3] - r, dg = pal[j * 3 + 1] - gg, db = pal[j * 3 + 2] - b, dd = dr * dr * 2 + dg * dg * 4 + db * db * 3; if (dd < bd) { bd = dd; bi = j; } }
+      for (let j = 0; j < count; j++) {
+        const dr = pal[j * 3] - r, dg = pal[j * 3 + 1] - gg, db = pal[j * 3 + 2] - b, rm = (pal[j * 3] + r) / 2;
+        const dd = (2 + rm / 256) * dr * dr + 4 * dg * dg + (2 + (255 - rm) / 256) * db * db;
+        if (dd < bd) { bd = dd; bi = j; }
+      }
       lut[k] = bi; return bi;
     };
     const out = new Bytes();
     out.str('GIF89a'); out.u16(w); out.u16(h); out.byte(0xF7); out.byte(0); out.byte(0); out.bytes(pal, 768);
     out.byte(0x21); out.byte(0xFF); out.byte(11); out.str('NETSCAPE2.0'); out.byte(3); out.byte(1); out.u16(0); out.byte(0);
     const idx = new Uint8Array(w * h), dith = S.dither;
+    let e0 = new Float32Array((w + 2) * 3), e1 = new Float32Array((w + 2) * 3);
+    const STR = .8;
     for (let f = 0; f < N; f++) {
       render(ctx, sc, f / N, f, false);
       const d = ctx.getImageData(0, 0, w, h).data;
-      let p = 0;
+      e0.fill(0); e1.fill(0);
       for (let y = 0; y < h; y++) {
-        const by = (y & 3) << 2;
-        for (let x = 0; x < w; x++, p++) {
-          const i = p << 2; let r = d[i], gg = d[i + 1], b = d[i + 2];
+        const ltr = (y & 1) === 0, row = y * w;
+        for (let xi = 0; xi < w; xi++) {
+          const x = ltr ? xi : w - 1 - xi, p = row + x, i = p << 2, ei = (x + 1) * 3;
+          let r = d[i], gg = d[i + 1], b = d[i + 2];
           if (dith) {
-            const o = (BAYER[by | (x & 3)] - 7.5) * .9;
-            r += o; gg += o; b += o;
+            r += e0[ei]; gg += e0[ei + 1]; b += e0[ei + 2];
             r = r < 0 ? 0 : r > 255 ? 255 : r; gg = gg < 0 ? 0 : gg > 255 ? 255 : gg; b = b < 0 ? 0 : b > 255 ? 255 : b;
           }
-          const k = (r >> 3) << 10 | (gg >> 3) << 5 | (b >> 3);
-          const v = lut[k]; idx[p] = v >= 0 ? v : nearest(k);
+          const k = (r >> 2) << 12 | (gg >> 2) << 6 | (b >> 2);
+          let v = lut[k]; if (v < 0) v = nearest(k);
+          idx[p] = v;
+          if (dith) {
+            const er = (r - pal[v * 3]) * STR, eg = (gg - pal[v * 3 + 1]) * STR, eb = (b - pal[v * 3 + 2]) * STR;
+            const fwd = ltr ? 3 : -3;
+            e0[ei + fwd] += er * 7 / 16; e0[ei + fwd + 1] += eg * 7 / 16; e0[ei + fwd + 2] += eb * 7 / 16;
+            e1[ei - fwd] += er * 3 / 16; e1[ei - fwd + 1] += eg * 3 / 16; e1[ei - fwd + 2] += eb * 3 / 16;
+            e1[ei] += er * 5 / 16; e1[ei + 1] += eg * 5 / 16; e1[ei + 2] += eb * 5 / 16;
+            e1[ei + fwd] += er / 16; e1[ei + fwd + 1] += eg / 16; e1[ei + fwd + 2] += eb / 16;
+          }
         }
+        const t = e0; e0 = e1; e1 = t; e1.fill(0);
       }
       out.byte(0x21); out.byte(0xF9); out.byte(4); out.byte(0x04); out.u16(delay); out.byte(0); out.byte(0);
       out.byte(0x2C); out.u16(0); out.u16(0); out.u16(w); out.u16(h); out.byte(0);
@@ -952,7 +1010,7 @@ function exportPNG() {
   if (!proc) { toast('먼저 사진을 넣어주세요'); return; }
   const g = geo(), sc = S.png, c = document.createElement('canvas');
   c.width = Math.round(g.CW * sc); c.height = Math.round(g.total * sc);
-  render(c.getContext('2d'), sc, curU(), Math.floor(performance.now() / 90), false);
+  render(ctx2d(c), sc, curU(), Math.floor(performance.now() / 90), false);
   c.toBlob(b => { download(b, fname('png')); toast('PNG 저장 완료'); }, 'image/png');
 }
 function fname(ext) { const d = new Date(), p = n => String(n).padStart(2, '0'); return `viewfinder-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}.${ext}`; }
@@ -1134,10 +1192,8 @@ function setAccent(c) { S.accent = c; $$('.swc').forEach(s => s.classList.toggle
 $$('.swc[data-color]').forEach(s => s.onclick = () => setAccent(s.dataset.color));
 $('#colorPick').addEventListener('input', e => { setAccent(e.target.value); e.target.parentElement.classList.add('on'); });
 
-$('#dateText').value = S.dateText;
 $('#captionText').value = S.caption;
 $('#captionText').addEventListener('input', e => { S.caption = e.target.value; dirty = true; });
-$('#dateText').addEventListener('input', e => { S.dateText = e.target.value; dirty = true; });
 
 function updateGifNote() {
   const g = geo(), w = S.gifW, h = Math.round(g.total * S.gifW / g.CW), n = Math.round(S.gifDur * S.gifFps);
